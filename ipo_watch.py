@@ -32,6 +32,7 @@ INTERNAL_COLUMNS = [
     "회사",
     "업종",
     "개인청약_시작일",
+    "개인청약_종료일",
     "상장일",
     "네이버_일정열",
     "네이버_종목코드",
@@ -79,6 +80,7 @@ EXCEL_COLUMNS = [
     "종목",
     "업종",
     "증권사",
+    "청약일",
     "상장일",
     "수요예측\n경쟁률",
     "일반청약\n경쟁률",
@@ -607,6 +609,7 @@ def update_existing_naver_fields(df, run_date):
             ("업종", "업종"),
             ("증권사", "증권사"),
             ("개인청약_시작일", "개인청약_시작일"),
+            ("개인청약_종료일", "개인청약_종료일"),
             ("상장일", "상장일"),
             ("일반청약_경쟁률", "일반청약_경쟁률"),
             ("네이버_종목코드", "네이버_종목코드"),
@@ -1826,6 +1829,16 @@ def stable_result_numbers(df, output_csv=OUTPUT_CSV):
     return numbers
 
 
+def subscription_dates(start, end):
+    if not has_value(start):
+        return ""
+    first = str(start).strip()
+    if not has_value(end) or first == str(end).strip():
+        return first
+    last = str(end).strip()
+    return first + " ~ " + (last[5:] if first[:5] == last[:5] else last)
+
+
 def to_excel_shape(df):
     for col in INTERNAL_COLUMNS:
         if col not in df.columns:
@@ -1836,6 +1849,7 @@ def to_excel_shape(df):
     shaped["종목"] = df["회사"]
     shaped["업종"] = df["업종"]
     shaped["증권사"] = df["증권사"]
+    shaped["청약일"] = [subscription_dates(a, b) for a, b in zip(df["개인청약_시작일"], df["개인청약_종료일"])]
     shaped["상장일"] = df["상장일"]
     shaped["수요예측\n경쟁률"] = df["수요예측_경쟁률"].map(safe_float)
     shaped["일반청약\n경쟁률"] = df["일반청약_경쟁률"].map(safe_float)

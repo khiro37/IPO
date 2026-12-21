@@ -29,6 +29,7 @@ WATCH_COLUMNS = [
     "종목",
     "업종",
     "증권사",
+    "청약일",
     "상장일",
     "수요예측\n경쟁률",
     "일반청약\n경쟁률",
@@ -377,7 +378,7 @@ def prepare_watch_editor_table(table):
 
 
 def watch_column_config():
-    config = {"_row_id": None}
+    config = {"_row_id": None, "청약일": st.column_config.TextColumn("청약일", width=157, help="일반투자자 청약 시작일과 종료일")}
     config["시가총액"] = st.column_config.NumberColumn("시가총액", format="%,.0f억")
     for col in WATCH_COMPETITION_COLUMNS:
         config[col] = st.column_config.NumberColumn(col, format="%,.2f")
@@ -479,6 +480,7 @@ def history_to_watch_table(df):
     spec_mask = is_spec_row(column_or_blank(df, "구분"), table["종목"])
     table.loc[spec_mask, "업종"] = "스펙"
     table["증권사"] = column_or_blank(df, "증권사")
+    table["청약일"] = column_or_blank(df, "청약일").fillna("")
     table["상장일"] = column_or_blank(df, "상장일").fillna("")
     table["수요예측\n경쟁률"] = column_or_blank(df, "수요예측_경쟁률").map(rounded_number_or_blank)
     table["일반청약\n경쟁률"] = column_or_blank(df, "일반청약_경쟁률").map(rounded_number_or_blank)
@@ -589,6 +591,7 @@ def watch_table_to_history_frame(table):
     source = table.copy().fillna("")
     out = pd.DataFrame(index=source.index)
     listed_dates = pd.to_datetime(column_or_blank(source, "상장일"), errors="coerce")
+    out["청약일"] = column_or_blank(source, "청약일")
     out["상장일"] = column_or_blank(source, "상장일")
     out["연도"] = pd.to_numeric(column_or_blank(source, "_연도"), errors="coerce")
     out["연도"] = out["연도"].fillna(listed_dates.dt.year)
@@ -1451,16 +1454,8 @@ with tab_watch:
         if any(pd.isna(row.get(col)) for col in WATCH_COMPETITION_COLUMNS + ["의무확약비율(전)", "의무확약비율(후)"]):
             return "일부 미확인"
         return "청약 지표 확인"
-    visible_watch_table.insert(visible_watch_table.columns.get_loc("종목") + 1, "수집 상태", watch_table.apply(collection_status, axis=1))
+    visible_watch_table.insert(len(visible_watch_table.columns), "수집 상태", watch_table.apply(collection_status, axis=1))
     st.caption("상장일 시세는 다음 날부터 반영합니다. 미확인 값은 평균에서 제외하며, 매도가와 수익금은 직접 입력한 기록입니다.")
-    status_file = BASE_DIR / "ipo_watch_raw.csv"
-    if status_file.exists():
-        status_rows = pd.read_csv(status_file, dtype=str).fillna("")
-        if "공모상태" in status_rows:
-            pending = status_rows[status_rows["공모상태"].isin(["공모철회", "증권신고서제출"])]
-            if not pending.empty:
-                with st.expander(f"철회·일정 변경 {len(pending)}건 · 통계 제외"):
-                    st.dataframe(pending[["회사", "공모상태", "개인청약_시작일"]], hide_index=True)
     st.dataframe(
         style_watch_table(visible_watch_table, watch_table_for_style),
         width="stretch",
