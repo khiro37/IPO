@@ -195,7 +195,7 @@ def parse_percent_value(value):
     if pd.isna(number):
         return pd.NA
     number = float(number)
-    return number / 100 if abs(number) > 1 else number
+    return number / 100 if "%" in str(value) or abs(number) > 1 else number
 
 
 def comma_number_string(value, digits=0):
@@ -209,6 +209,8 @@ def percent_string(value, digits=2):
     if pd.isna(value):
         return ""
     try:
+        if digits == 2 and 0 < abs(float(value)) < 0.00005:
+            digits = 5
         return f"{float(value) * 100:.{digits}f}%"
     except (TypeError, ValueError):
         return value
@@ -380,7 +382,7 @@ def watch_column_config():
     for col in WATCH_COMPETITION_COLUMNS:
         config[col] = st.column_config.NumberColumn(col, format="%,.2f")
     for col in WATCH_PERCENT_DISPLAY_COLUMNS:
-        config[col] = st.column_config.NumberColumn(col, format="%.2f%%")
+        config[col] = st.column_config.NumberColumn(col, format="%.5f%%" if col == "의무확약비율(전)" else "%.2f%%")
     return config
 
 
@@ -430,6 +432,8 @@ def format_ratio_cell(value, digits=1):
     if pd.isna(value):
         return ""
     try:
+        if digits == 2 and 0 < abs(float(value)) < 0.00005:
+            digits = 5
         return f"{float(value) * 100:.{digits}f}%"
     except (TypeError, ValueError):
         return value
@@ -475,7 +479,7 @@ def history_to_watch_table(df):
     spec_mask = is_spec_row(column_or_blank(df, "구분"), table["종목"])
     table.loc[spec_mask, "업종"] = "스펙"
     table["증권사"] = column_or_blank(df, "증권사")
-    table["상장일"] = ""
+    table["상장일"] = column_or_blank(df, "상장일").fillna("")
     table["수요예측\n경쟁률"] = column_or_blank(df, "수요예측_경쟁률").map(rounded_number_or_blank)
     table["일반청약\n경쟁률"] = column_or_blank(df, "일반청약_경쟁률").map(rounded_number_or_blank)
     table["의무확약비율(전)"] = column_or_blank(df, "의무확약비율_전").map(percent_string)
@@ -585,6 +589,7 @@ def watch_table_to_history_frame(table):
     source = table.copy().fillna("")
     out = pd.DataFrame(index=source.index)
     listed_dates = pd.to_datetime(column_or_blank(source, "상장일"), errors="coerce")
+    out["상장일"] = column_or_blank(source, "상장일")
     out["연도"] = pd.to_numeric(column_or_blank(source, "_연도"), errors="coerce")
     out["연도"] = out["연도"].fillna(listed_dates.dt.year)
     out["번호"] = pd.to_numeric(column_or_blank(source, "번호").map(parse_number), errors="coerce")
@@ -616,7 +621,7 @@ def watch_table_to_history_frame(table):
 
 def is_spec_row(type_series, name_series):
     text = type_series.fillna("").astype(str) + " " + name_series.fillna("").astype(str)
-    return text.str.contains("스팩|스펙|spec|히어로", case=False, regex=True, na=False)
+    return text.str.contains("스팩|스펙|spec|히어로|기업인수목적", case=False, regex=True, na=False)
 
 
 def apply_spec_normalization(df):
@@ -1414,7 +1419,7 @@ with tab_factor:
 with tab_watch:
     st.subheader("공모주 청약 지표")
     watch_df = pd.read_csv(WATCH_FILE) if WATCH_FILE.exists() else pd.DataFrame()
-    watch_table = merge_watch_and_history(watch_df, history).fillna("")
+    watch_table = merge_watch_and_history(watch_df, pd.read_csv(HISTORY_FILE)).fillna("")
     watch_table = apply_manual_inputs(watch_table)
     watch_table = format_watch_table(watch_table)
     watch_table = filter_by_industry_group(watch_table, selected_industry_group).copy()
@@ -1435,7 +1440,27 @@ with tab_watch:
     st.caption("청약 경쟁률, 확약비율, 유통비율, 시가총액과 상장 후 가격 흐름을 종목별로 정리합니다.")
     watch_stats_display = watch_stats if is_admin else mask_public_columns(watch_stats, ["수익금"])
     st.dataframe(watch_stats_display, width="stretch", hide_index=True)
-    visible_watch_table = watch_table if is_admin else mask_public_columns(watch_table)
+    visible_watch_table = (watch_table if is_admin else mask_public_columns(watch_table)).copy()
+    def collection_status(row):
+        listed = pd.to_datetime(row.get("상장일"), errors="coerce")
+        today = pd.Timestamp.now(tz="Asia/Seoul").tz_localize(None).normalize()
+        if pd.notna(listed) and listed > today:
+            return "상장 예정"
+        if pd.notna(listed) and listed == today:
+            return "상장 당일"
+        if any(pd.isna(row.get(col)) for col in WATCH_COMPETITION_COLUMNS + ["의무확약비율(전)", "의무확약비율(후)"]):
+            return "일부 미확인"
+        return "청약 지표 확인"
+    visible_watch_table.insert(visible_watch_table.columns.get_loc("종목") + 1, "수집 상태", watch_table.apply(collection_status, axis=1))
+    st.caption("상장일 시세는 다음 날부터 반영합니다. 미확인 값은 평균에서 제외하며, 매도가와 수익금은 직접 입력한 기록입니다.")
+    status_file = BASE_DIR / "ipo_watch_raw.csv"
+    if status_file.exists():
+        status_rows = pd.read_csv(status_file, dtype=str).fillna("")
+        if "공모상태" in status_rows:
+            pending = status_rows[status_rows["공모상태"].isin(["공모철회", "증권신고서제출"])]
+            if not pending.empty:
+                with st.expander(f"철회·일정 변경 {len(pending)}건 · 통계 제외"):
+                    st.dataframe(pending[["회사", "공모상태", "개인청약_시작일"]], hide_index=True)
     st.dataframe(
         style_watch_table(visible_watch_table, watch_table_for_style),
         width="stretch",

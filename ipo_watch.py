@@ -69,6 +69,7 @@ INTERNAL_COLUMNS = [
     "시가총액_근거",
     "유통가능_근거",
     "가격_근거",
+    "공모상태",
     "네이버_원자료",
     "오류",
 ]
@@ -167,14 +168,14 @@ def fetch_url(url, params=None, timeout=40, retries=3, retry_delay=3):
         except HTTPError as error:
             last_error = error
             if 400 <= error.code < 500 and error.code not in {408, 429}:
-                raise RuntimeError(f"HTTP 오류: {error.code} {error.reason} ({request_url})") from error
+                raise RuntimeError(f"HTTP 오류: {error.code} {error.reason} ({url})") from error
         except URLError as error:
             last_error = error
         if attempt < retries:
             time.sleep(retry_delay * attempt)
     if isinstance(last_error, HTTPError):
-        raise RuntimeError(f"HTTP 오류: {last_error.code} {last_error.reason} ({request_url})") from last_error
-    raise RuntimeError(f"네트워크 오류: {getattr(last_error, 'reason', last_error)} ({request_url})") from last_error
+        raise RuntimeError(f"HTTP 오류: {last_error.code} {last_error.reason} ({url})") from last_error
+    raise RuntimeError(f"네트워크 오류: {getattr(last_error, 'reason', last_error)} ({url})") from last_error
 
 
 def load_dart_api_key():
@@ -182,14 +183,6 @@ def load_dart_api_key():
     if key:
         return key
 
-    # 로컬 전용 fallback. 공개 저장소에 키를 새로 복제하지 않기 위해 기존 로컬 파일에서만 읽는다.
-    for path in [PROJECT_DIR / "ship" / "ship_order.py", PROJECT_DIR / "증권사" / "securities_valueup.py"]:
-        if not path.exists():
-            continue
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        match = re.search(r'["\']([A-Za-z0-9]{40})["\']', text)
-        if match:
-            return match.group(1)
     return ""
 
 
@@ -355,7 +348,7 @@ def clean_naver_company_name(value):
 
 
 def is_spac_company(value):
-    return bool(re.search(r"스팩|스펙|spec|spac", str(value), re.IGNORECASE))
+    return bool(re.search(r"스팩|스펙|spec|spac|기업인수목적", str(value), re.IGNORECASE))
 
 
 NAVER_INFO_LABELS = [
@@ -507,6 +500,7 @@ def parse_naver_ipo_api_item(item):
         "네이버_공모가": parse_money_number(offer_price) if has_value(offer_price) else pd.NA,
         "일반청약_경쟁률": parse_money_number(competition) if has_value(competition) else pd.NA,
         "네이버_종목코드": ipo_code,
+        "공모상태": api_text("ipoStatus"),
         "네이버_원자료": json.dumps(item, ensure_ascii=False, separators=(",", ":")),
     }
 
@@ -570,7 +564,7 @@ def naver_ipo_candidates(run_date):
     candidates = []
     for row in rows:
         parsed = dict(row)
-        if not parsed["회사"]:
+        if not parsed["회사"] or parsed.get("공모상태") == "공모철회":
             continue
         subscription_start = datetime.strptime(parsed["개인청약_시작일"], "%Y-%m-%d").date() if parsed["개인청약_시작일"] else None
         subscription_end = datetime.strptime(parsed["개인청약_종료일"], "%Y-%m-%d").date() if parsed["개인청약_종료일"] else None
@@ -609,6 +603,7 @@ def update_existing_naver_fields(df, run_date):
             continue
 
         for target, source in [
+            ("공모상태", "공모상태"),
             ("업종", "업종"),
             ("증권사", "증권사"),
             ("개인청약_시작일", "개인청약_시작일"),
@@ -621,6 +616,8 @@ def update_existing_naver_fields(df, run_date):
             if has_value(value):
                 row[target] = value
 
+        if row.get("공모상태") in ("공모철회", "증권신고서제출"):
+            row["상장일"] = ""
         if is_spac_company(row.get("회사")):
             offer_price = naver_info.get("네이버_공모가", pd.NA)
             if has_value(offer_price):
@@ -763,6 +760,12 @@ def download_document_text(api_key, rcept_no):
 
 
 def extract_general_subscription_competition(text):
+    flat = compact_text(text)
+    rows = re.findall(r"일반투자자\s+([\d,.%\s]+)\s+(?:합\s*)?계\s+", flat)
+    for row in reversed(rows):
+        amounts = numbers_from_line(row)
+        if len(amounts) == 10 and amounts[0] > 0:
+            return round(amounts[3] / amounts[0], 2), "일반투자자 " + row
     context = find_forward_context(text, ["청약 및 배정현황"], 6000)
     if not context:
         return pd.NA, ""
@@ -778,26 +781,29 @@ def extract_general_subscription_competition(text):
 
 
 def extract_final_lockup_ratio(text):
-    context = find_forward_context(text, ["의무보유확약기간별 배정현황"], 5000)
-    if not context:
+    flat = compact_text(text)
+    # 정정 전 표가 함께 실리는 경우 본문 쪽의 마지막 유효 표를 사용한다.
+    headings = list(re.finditer(r"의무\s*보유\s*확약\s*기간\s*별\s*배정\s*현황", flat))
+    for heading in reversed(headings):
+        section = flat[heading.end():heading.end() + 5000]
+        section = re.split(r"Ⅲ\.|\s+6\.\s+[가-힣]|주\s*1\)", section)[0]
+        rows = re.search(r"미\s*확약\s+([\d,.%\-\s]+?)\s+(?:합\s*)?계\s+([\d,.%\-\s]+)", section)
+        if not rows:
+            continue
+        uncommitted_line = '미확약 ' + rows[1].strip()
+        total_line = '계 ' + rows[2].strip()
+        uncommitted = aggregate_quantity_from_row(uncommitted_line)
+        total = aggregate_quantity_from_row(total_line)
+        if total_line.endswith("-") and numbers_from_line(total_line) and numbers_from_line(total_line)[-1] > 101:
+            total = numbers_from_line(total_line)[-1] if numbers_from_line(total_line) else pd.NA
+        if pd.isna(total) or pd.isna(uncommitted) or not 0 <= uncommitted <= total or total <= 0:
+            continue
+        if not total_line.endswith("-") and not 99 <= numbers_from_line(total_line)[-1] <= 101:
+            continue
+        ratio = (total - uncommitted) / total
+        break
+    else:
         return pd.NA, pd.NA, pd.NA, ""
-    section_end = context.find("Ⅲ.")
-    if section_end > 0:
-        context = context[:section_end]
-    rows = re.search(
-        r"미확약\s+(.*?)\s+(?:계|합계)\s+(.*?)(?=\s+(?:주\s*1\)|Ⅲ\.|$))",
-        context,
-        re.DOTALL,
-    )
-    if not rows:
-        return pd.NA, pd.NA, pd.NA, ""
-    uncommitted_line = compact_text(f"미확약 {rows.group(1)}")
-    total_line = compact_text(f"계 {rows.group(2)}")
-    uncommitted = aggregate_quantity_from_row(uncommitted_line)
-    total = aggregate_quantity_from_row(total_line)
-    if pd.isna(total) or not total:
-        return pd.NA, total, uncommitted, compact_text(f"{total_line} / {uncommitted_line}")
-    ratio = (float(total) - (float(uncommitted) if pd.notna(uncommitted) else 0.0)) / float(total)
     return ratio, total, uncommitted, compact_text(f"{total_line} / {uncommitted_line}")
 
 
@@ -815,11 +821,12 @@ def parse_issuance_report_metrics(text, existing_metrics):
     float_shares = safe_float(existing_metrics.get("유통가능주식수", pd.NA))
     market_cap = safe_float(existing_metrics.get("시가총액_억원", pd.NA))
     offer_price = safe_float(existing_metrics.get("공모가", pd.NA))
-    if pd.notna(float_shares) and pd.notna(market_cap) and pd.notna(offer_price) and pd.notna(final_total):
+    if all(pd.notna(v) and v > 0 for v in (float_shares, market_cap, offer_price, final_total)) and pd.notna(final_uncommitted):
         total_shares = market_cap * 100_000_000 / offer_price
-        final_locked_shares = float(final_total) - (float(final_uncommitted) if pd.notna(final_uncommitted) else 0.0)
-        final_float_shares = max(0.0, float(float_shares) - final_locked_shares)
-        metrics["유통가능비율_후"] = final_float_shares / total_shares if total_shares else pd.NA
+        final_locked_shares = float(final_total) - float(final_uncommitted)
+        final_float_shares = float(float_shares) - final_locked_shares
+        if 0 <= final_float_shares <= total_shares:
+            metrics["유통가능비율_후"] = final_float_shares / total_shares
     return metrics
 
 
@@ -832,7 +839,7 @@ def apply_issuance_report(api_key, corp_code, row, run_date):
         return row
     report = reports[0]
     text = download_document_text(api_key, report["접수번호"])
-    row.update(parse_issuance_report_metrics(text, row))
+    row.update({k: v for k, v in parse_issuance_report_metrics(text, row).items() if has_value(v)})
     row["발행실적_접수번호"] = report["접수번호"]
     row["발행실적_URL"] = report["DART_URL"]
     return row
@@ -902,6 +909,9 @@ def update_existing_listing_prices(df, run_date, refresh_corp_codes=False):
 
     for source_row in df.to_dict("records"):
         row = dict(source_row)
+        if row.get("공모상태") in ("공모철회", "증권신고서제출"):
+            rows.append(row)
+            continue
         listing_date = parse_short_date(row.get("상장일", ""), run_date.year)
         if not listing_date or run_date <= listing_date:
             rows.append(row)
@@ -972,10 +982,10 @@ def update_existing_issuance_reports(df, run_date, refresh_corp_codes=False):
 
     for source_row in df.to_dict("records"):
         row = dict(source_row)
-        if is_spac_company(row.get("회사")):
+        if row.get("공모상태") in ("공모철회", "증권신고서제출"):
             rows.append(row)
             continue
-        if has_value(row.get("발행실적_접수번호")) and has_value(row.get("의무확약비율_후")):
+        if all(has_value(row.get(k)) for k in ("발행실적_접수번호", "의무확약비율_후", "유통가능비율_후", "일반청약_경쟁률")):
             rows.append(row)
             continue
 
@@ -1039,7 +1049,7 @@ def update_existing_prospectuses(df, run_date, refresh_corp_codes=False):
     rows = []
     for source_row in df.to_dict("records"):
         row = dict(source_row)
-        if is_spac_company(row.get("회사")):
+        if row.get("공모상태") in ("공모철회", "증권신고서제출"):
             rows.append(row)
             continue
 
@@ -1082,11 +1092,23 @@ def update_existing_prospectuses(df, run_date, refresh_corp_codes=False):
                 raise RuntimeError("최근 1년 투자설명서 공시를 찾지 못했습니다.")
 
             filing = filings[0]
+            if (row.get("접수번호") == filing["접수번호"] and
+                    all(has_value(row.get(k)) for k in ("공모가", "수요예측_경쟁률", "의무확약비율_전",
+                                                         "시가총액_억원", "유통가능주식수", "유통가능비율"))):
+                rows.append(row)
+                continue
             row.update(filing)
             row["DART회사명"] = dart_name
             row["DART법인코드"] = corp_code
             text = download_document_text(api_key, filing["접수번호"])
             metrics = parse_prospectus_metrics(text)
+            info = json.loads(row.get("네이버_원자료") or "{}")
+            fixed = safe_float(info.get("fixPubPrice"))
+            if pd.notna(fixed) and fixed > 0:
+                metrics["공모가"] = fixed
+                metrics["공모가_근거"] = "네이버 금융 확정공모가"
+                metrics["시가총액_억원"], metrics["시가총액_근거"] = extract_market_cap(
+                    text, fixed, metrics["유통가능주식수"], metrics["유통가능비율"])
             existing_underwriters = [
                 name.strip()
                 for name in re.split(r"[,/]", str(row.get("증권사", "")))
@@ -1101,6 +1123,12 @@ def update_existing_prospectuses(df, run_date, refresh_corp_codes=False):
                 metrics["증권사"] = row["증권사"]
             elif not parsed_underwriters and row.get("증권사"):
                 metrics["증권사"] = row["증권사"]
+            if is_spac_company(row["회사"]):
+                for field in ["공모가", "증권사", "공모가_근거"]:
+                    metrics.pop(field, None)
+                if not has_value(metrics.get("유통가능주식수")):
+                    for field in ["유통가능비율", "시가총액_억원", "유통가능_근거", "시가총액_근거"]:
+                        metrics.pop(field, None)
             for key, value in metrics.items():
                 if has_value(value):
                     row[key] = value
@@ -1234,19 +1262,23 @@ def extract_offer_price(text):
     return parse_money_number(value), source
 
 
+def demand_rows(text):
+    """수요예측 표의 마지막 열(합계)과 직전 행의 신청 주식 수를 함께 읽는다."""
+    flat = compact_text(text)
+    pattern = r"([\d,]+)\s+경쟁[률율]\s*(?:\(?주\s*\d+\))?\s+([\d,.\s:：\-]+)"
+    for match in reversed(list(re.finditer(pattern, flat))):
+        tokens = re.sub(r"[:：]\s*1\b", "", match[2]).strip().split()
+        if len(tokens) < 4 or not re.fullmatch(r"[\d,]+(?:\.\d+)?", tokens[-1]):
+            continue
+        shares = int(match[1].replace(",", ""))
+        if shares >= 1000:
+            yield float(tokens[-1].replace(",", "")), shares, flat[match.start()-110:match.end()], flat[match.end():match.end()+18000]
+
+
 def extract_demand_competition(text):
-    context = find_context(text, ["수요예측 참여 내역", "수요예측참여내역"], 6500)
-    source_text = context or text
-    match = re.search(
-        r"경쟁률\s*(?:\(\s*주\d+\s*\)|주\d+\))?\s+(.{0,900}?)(?:주\d+\)|\([나-힣]\)|수요예측 신청가격|$)",
-        source_text,
-    )
-    if match:
-        values = numbers_from_line(match.group(1))
-        if values:
-            return values[-1], compact_text(source_text[max(0, match.start() - 120): match.end() + 180])
-    value, source = extract_first([r"경쟁률.{0,500}?([\d,.]+)\s*(?:대\s*)?[:：]\s*1"], source_text)
-    return parse_money_number(value), source
+    for competition, _, source, _ in demand_rows(text):
+        return competition, source
+    return pd.NA, ""
 
 
 def numbers_from_line(line):
@@ -1272,48 +1304,44 @@ def aggregate_quantity_from_row(row_text):
 
 
 def extract_lockup_ratio(text):
-    context = find_forward_context(
-        text,
-        ["의무보유확약기간별 수요예측 참여내역", "의무보유확약 기간별 수요예측 참여내역"],
-        9000,
-    )
-    if not context:
-        context = find_forward_context(text, ["의무보유 확약"], 9000)
-    if not context:
-        return pd.NA, pd.NA, pd.NA, ""
-    section_end = context.find("(라)")
-    if section_end > 0:
-        context = context[:section_end]
-
-    uncommitted_rows = list(re.finditer(r"(미확약\s+.*?)(?:\s+(?:계|합계)\s+)", context))
-    total_rows = list(re.finditer(r"((?:계|합계)\s+.*?)(?:\s+주\d+\)|\s+\([라-힣]\)|$)", context))
-
-    if uncommitted_rows:
-        uncommitted_line = compact_text(uncommitted_rows[-1].group(1))
-        uncommitted = aggregate_quantity_from_row(uncommitted_line)
-        source2 = uncommitted_line
-    else:
-        value, source2 = extract_first([r"미확약.{0,500}?([\d,]+)\s*(?:주|건|%)"], context)
-        uncommitted = parse_money_number(value)
-
-    if total_rows:
-        total_line = compact_text(total_rows[-1].group(1))
-        total = aggregate_quantity_from_row(total_line)
-        source = total_line
-    else:
-        value, source = extract_first([r"(?:계|합계).{0,500}?([\d,]+)\s*(?:주|건|%)"], context)
-        total = parse_money_number(value)
-
-    if (
-        pd.isna(total)
-        or pd.isna(uncommitted)
-        or float(total) < 1_000
-        or float(uncommitted) < 0
-        or float(uncommitted) > float(total)
-    ):
-        return pd.NA, pd.NA, pd.NA, compact_text(f"{source} / {source2}")
-    ratio = (float(total) - float(uncommitted)) / float(total)
-    return ratio, total, uncommitted, compact_text(f"{source} / {source2}")
+    # 일부 증권사는 미확약을 맨 앞에 두거나 합계를 별도 표로 이어 쓴다.
+    for _, shares, _, body in demand_rows(text):
+        body = re.split(r"\(라\)\s*주당|4\.\s*모집 또는 매출절차", body)[0]
+        for m in reversed(list(re.finditer(r"미\s*확약\s+([\d,.\s-]+)", body))):
+            fields = re.sub(r"\s+\d+\.\s*$", "", m[1]).split()
+            tail = body[m.end():m.end()+1800]
+            if len(fields) > 1 and tail.startswith(("일", "개월")):
+                fields.pop()
+                if fields and fields[-1].endswith("."):
+                    fields.pop()
+            total = re.search(r"(?:합\s*)?계\s+([\d,.\s-]+)", tail)
+            if not total or len(fields) < 2:
+                continue
+            totals = total[1].split()
+            share_text = str(shares)
+            clean = lambda value: value.replace(",", "")
+            if len(totals) >= 3 and clean(totals[-2]) == share_text:
+                value = fields[-2]
+            elif totals and clean(totals[-1]) == share_text:
+                value = fields[-1]
+            else:
+                split = re.search(r"(?:외국|해외)\s*기관투자자\s+합\s*계.{0,170}?(?:거래실적\s*무|신청가격)\s*(?:건수 수량 신청가격\s*)*([\d,.\s-]+)", tail)
+                if not split:
+                    continue
+                cells = split[1].split()
+                if len(cells) < 18 or clean(cells[-2]) != share_text:
+                    continue
+                first = re.search(r"(?:15일|[136]개월)\s*확약", tail[:total.start()])
+                if not first and len(cells) % 9:
+                    continue
+                value = cells[7 if first else -11]
+            if not clean(value).isdigit():
+                continue
+            uncommitted = int(clean(value))
+            if 0 <= uncommitted <= shares:
+                return (shares-uncommitted)/shares, shares, uncommitted, f"합계 {shares} / 미확약 {uncommitted} (수요예측 신청수량 대조)"
+        break
+    return pd.NA, pd.NA, pd.NA, ""
 
 
 def extract_market_cap(text, offer_price, float_shares=pd.NA, float_ratio=pd.NA):
@@ -1322,6 +1350,9 @@ def extract_market_cap(text, offer_price, float_shares=pd.NA, float_ratio=pd.NA)
         return pd.NA, ""
 
     flat_text = compact_text(text)
+    changed = list(re.finditer(r"상장예정주식수는\s*([\d,]+)주로\s*변경되었습니다", flat_text))
+    if changed:
+        return int(changed[-1][1].replace(",", "")) * offer_price / 1e8, changed[-1][0]
     share_patterns = [
         r"(?:총\s*)?상장\s*예정\s*(?:주식|증권)\s*(?:총\s*)?수"
         r"(?:\s*\([^)]{0,60}\))?\s*(?:는|은|가|인)?\s*(?:총\s*)?"
@@ -1385,6 +1416,20 @@ def extract_float_shares(text):
     context = find_context(text, ["유통가능", "상장직후 유통", "상장 후 유통"], 7000)
     source_text = compact_text(text)
 
+    immediate = list(re.finditer(r"(?:제외한|주식수)\s*([\d,]+)\s*주\s*\(\s*공모 후\s*([\d.]+)\s*%\s*\)는\s*상장\s*직후\s*시장에서\s*유통\s*가능|상장일\s*출회가능\s+([\d,]+)\s+([\d.]+)%", source_text))
+    if immediate:
+        m = immediate[-1]
+        return int((m[1] or m[3]).replace(",", "")), float(m[2] or m[4]), m[0]
+    updated = list(re.finditer(r"주식수\s*([\d,]+)\s*주\s*\(\s*([\d.]+)\s*%\s*\)는\s*상장\s*직후\s*시장에서\s*유통가능", source_text))
+    if updated:
+        return int(updated[-1][1].replace(",", "")), float(updated[-1][2]), updated[-1][0]
+    spac = re.search(r"([\d,]+)주\s*중\s*(?:약\s*)?([\d.]+)%에\s*해당하는\s*([\d,]+)주는\s*상장\s*직후\s*유통\s*가능", source_text)
+    if spac:
+        return int(spac[3].replace(",", "")), float(spac[2]), spac[0]
+    direct = list(re.finditer(r"누적\s*비율\s*상장\s*직후\s+([\d,]+)\s+([\d.]+)%?\s+\1\s+\2", source_text))
+    if direct:
+        match = direct[-1]
+        return int(match[1].replace(",", "")), float(match[2]), match[0]
     listing_day_matches = list(
         re.finditer(
             r"(?:상장일|상장\s*직후|상장직후)\s*유통가능\s*"
@@ -1531,6 +1576,9 @@ def parse_prospectus_metrics(text):
     lockup_ratio, lockup_total, lockup_uncommitted, lockup_source = extract_lockup_ratio(text)
     float_shares, float_ratio, float_source = extract_float_shares(text)
     market_cap, market_cap_source = extract_market_cap(text, offer_price, float_shares, float_ratio)
+    if "주는 상장 직후 유통" in float_source and has_value(offer_price):
+        market_cap = numbers_from_line(float_source)[0] * offer_price / 100_000_000
+        market_cap_source = float_source
     underwriter = extract_underwriter(text)
     return {
         "공모가": offer_price,
@@ -1602,6 +1650,12 @@ def collect_ipo_watch(run_date, refresh_corp_codes=False):
             row.update(filing)
             text = download_document_text(api_key, filing["접수번호"])
             prospectus_metrics = parse_prospectus_metrics(text)
+            fixed = safe_float(candidate.get("네이버_공모가"))
+            if pd.notna(fixed) and fixed > 0:
+                prospectus_metrics["공모가"] = fixed
+                prospectus_metrics["공모가_근거"] = "네이버 금융 확정공모가"
+                prospectus_metrics["시가총액_억원"], prospectus_metrics["시가총액_근거"] = extract_market_cap(
+                    text, fixed, prospectus_metrics["유통가능주식수"], prospectus_metrics["유통가능비율"])
             if not is_valid_underwriter(prospectus_metrics.get("증권사")) and row.get("증권사"):
                 prospectus_metrics["증권사"] = row["증권사"]
             row.update(prospectus_metrics)
@@ -1721,7 +1775,7 @@ def format_percent(value):
     value = normalize_ratio_for_excel(value)
     if pd.isna(value):
         return ""
-    return f"{float(value) * 100:.2f}%"
+    return f"{float(value) * 100:.5f}%" if 0 < value < 0.00005 else f"{float(value) * 100:.2f}%"
 
 
 def format_return_percent(value):
@@ -1865,6 +1919,11 @@ def apply_existing_manual_result_values(excel_df, output_csv=OUTPUT_CSV):
     restored = excel_df.copy()
     for idx, row in restored.iterrows():
         values = manual_rows.get(result_row_key(row), {})
+        if not values:
+            name, day, _, broker = result_row_key(row).split("|")
+            matches = [v for key, v in manual_rows.items() if day and key.startswith(f"{name}|{day}|") and key.endswith("|" + broker)]
+            if len(matches) == 1:
+                values = matches[0]
         for col, value in values.items():
             restored.at[idx, col] = value
     restored = recalculate_manual_return_columns(restored)
@@ -1937,8 +1996,14 @@ def save_outputs(df, output_csv=OUTPUT_CSV, output_xlsx=OUTPUT_XLSX, raw_output_
             df[col] = ""
     raw_df = df[INTERNAL_COLUMNS]
     raw_df.to_csv(raw_output_csv, index=False, encoding="utf-8-sig")
-    excel_df = to_excel_shape(raw_df)
+    # 철회·다음 해로 연기된 건은 원자료에 보존하고 집계에서 분리한다.
+    active = raw_df["공모상태"].ne("공모철회") & ~(raw_df["공모상태"].eq("증권신고서제출") & raw_df["상장일"].fillna("").eq(""))
+    excel_df = to_excel_shape(raw_df.loc[active].reset_index(drop=True))
     excel_df = apply_existing_manual_result_values(excel_df, output_csv)
+    for col in ["수요예측_경쟁률", "의무확약비율_전", "일반청약_경쟁률", "의무확약비율_후", "유통가능비율_후"]:
+        missing = raw_df.loc[active & ~raw_df[col].map(has_value), "회사"].tolist()
+        if missing:
+            print(f"::warning::{col} 미확인 {', '.join(missing)}")
     sync_manual_inputs_from_excel(excel_df)
     excel_df.to_csv(output_csv, index=False, encoding="utf-8-sig")
     with pd.ExcelWriter(output_xlsx, engine="openpyxl") as writer:
