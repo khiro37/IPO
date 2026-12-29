@@ -1,10 +1,34 @@
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 import ipo_watch as ipo
 
 
 class DisclosureTests(unittest.TestCase):
+    def test_spac_skips_ratio_extraction(self):
+        with (patch.object(ipo, "extract_lockup_ratio", side_effect=AssertionError),
+              patch.object(ipo, "extract_float_shares", side_effect=AssertionError),
+              patch.object(ipo, "extract_final_lockup_ratio", side_effect=AssertionError),
+              patch.object(ipo, "extract_demand_competition", return_value=(120, "수요예측")),
+              patch.object(ipo, "extract_general_subscription_competition", return_value=(45, "청약"))):
+            before = ipo.parse_prospectus_metrics("", spac=True)
+            after = ipo.parse_issuance_report_metrics("", {"회사": "테스트기업인수목적"})
+        self.assertEqual(before["수요예측_경쟁률"], 120)
+        self.assertEqual(after, {"일반청약_경쟁률": 45, "발행실적_근거": "청약"})
+
+    def test_spac_excludes_stale_ratios_and_counts(self):
+        old = dict.fromkeys(ipo.SPAC_EXCLUDED_FIELDS, 0.25)
+        old.update({"발행실적_근거": "청약 / 확약", "일반청약_경쟁률": 45})
+        raw = pd.DataFrame([dict(old, 회사=name) for name in ("제1호스팩", "일반회사")])
+        cleaned = ipo.without_spac_ratios(raw)
+        self.assertTrue(cleaned.loc[0, ipo.SPAC_EXCLUDED_FIELDS].isna().all())
+        self.assertEqual(cleaned.loc[0, "발행실적_근거"], "청약")
+        self.assertEqual(cleaned.loc[0, "일반청약_경쟁률"], 45)
+        self.assertEqual(cleaned.iloc[1].to_dict(), raw.iloc[1].to_dict())
+        fields = [*ipo.LOCKUPS, "유통주식수 비율", "유통주식 비율(후)"]
+        self.assertTrue(ipo.to_excel_shape(raw).loc[0, fields].eq("").all())
+
     def test_lockup_display(self):
         cases = [(0, "0.00%"), (0.000025, "<0.01%"), (0.00009999, "<0.01%"),
                  (0.0001, "0.01%"), (0.00163934, "0.16%"), (1, "100.00%"), (pd.NA, "")]

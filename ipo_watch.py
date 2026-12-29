@@ -351,7 +351,24 @@ def clean_naver_company_name(value):
 
 
 def is_spac_company(value):
-    return bool(re.search(r"스팩|스펙|spec|spac|기업인수목적", str(value), re.IGNORECASE))
+    return bool(re.search(r"스팩|스펙|spec|spac|기업인수목적|키움히어로", str(value), re.IGNORECASE))
+
+
+SPAC_EXCLUDED_FIELDS = [
+    "의무확약비율_전", "의무확약비율_후", "의무보유확약_계", "의무보유확약_미확약",
+    "의무보유확약_후_계", "의무보유확약_후_미확약", "유통가능주식수", "유통가능비율",
+    "유통가능비율_후", "의무확약_근거", "유통가능_근거",
+]
+
+
+def without_spac_ratios(df):
+    df = df.copy()
+    mask = df["회사"].map(is_spac_company)
+    df.loc[mask, df.columns.intersection(SPAC_EXCLUDED_FIELDS)] = pd.NA
+    if "발행실적_근거" in df:
+        df.loc[mask, "발행실적_근거"] = df.loc[mask, "발행실적_근거"].fillna("").map(
+            lambda value: value.partition(" / ")[0].strip(" /"))
+    return df
 
 
 NAVER_INFO_LABELS = [
@@ -813,6 +830,8 @@ def extract_final_lockup_ratio(text):
 
 def parse_issuance_report_metrics(text, existing_metrics):
     general_competition, general_source = extract_general_subscription_competition(text)
+    if is_spac_company(existing_metrics.get("회사")):
+        return {"일반청약_경쟁률": general_competition, "발행실적_근거": general_source}
     final_lockup_ratio, final_total, final_uncommitted, final_source = extract_final_lockup_ratio(text)
     metrics = {
         "일반청약_경쟁률": general_competition,
@@ -989,7 +1008,10 @@ def update_existing_issuance_reports(df, run_date, refresh_corp_codes=False):
         if row.get("공모상태") in ("공모철회", "증권신고서제출"):
             rows.append(row)
             continue
-        if all(has_value(row.get(k)) for k in ("발행실적_접수번호", "의무확약비율_후", "유통가능비율_후", "일반청약_경쟁률")):
+        required = ["일반청약_경쟁률"]
+        if not is_spac_company(row.get("회사")):
+            required.extend(["발행실적_접수번호", "의무확약비율_후", "유통가능비율_후"])
+        if all(has_value(row.get(k)) for k in required):
             rows.append(row)
             continue
 
@@ -1096,16 +1118,18 @@ def update_existing_prospectuses(df, run_date, refresh_corp_codes=False):
                 raise RuntimeError("최근 1년 투자설명서 공시를 찾지 못했습니다.")
 
             filing = filings[0]
-            if (row.get("접수번호") == filing["접수번호"] and
-                    all(has_value(row.get(k)) for k in ("공모가", "수요예측_경쟁률", "의무확약비율_전",
-                                                         "시가총액_억원", "유통가능주식수", "유통가능비율"))):
+            spac = is_spac_company(row["회사"])
+            required = ["공모가", "수요예측_경쟁률", "시가총액_억원"]
+            if not spac:
+                required.extend(["의무확약비율_전", "유통가능주식수", "유통가능비율"])
+            if row.get("접수번호") == filing["접수번호"] and all(has_value(row.get(k)) for k in required):
                 rows.append(row)
                 continue
             row.update(filing)
             row["DART회사명"] = dart_name
             row["DART법인코드"] = corp_code
             text = download_document_text(api_key, filing["접수번호"])
-            metrics = parse_prospectus_metrics(text)
+            metrics = parse_prospectus_metrics(text, spac=spac)
             info = json.loads(row.get("네이버_원자료") or "{}")
             fixed = safe_float(info.get("fixPubPrice"))
             if pd.notna(fixed) and fixed > 0:
@@ -1127,12 +1151,9 @@ def update_existing_prospectuses(df, run_date, refresh_corp_codes=False):
                 metrics["증권사"] = row["증권사"]
             elif not parsed_underwriters and row.get("증권사"):
                 metrics["증권사"] = row["증권사"]
-            if is_spac_company(row["회사"]):
+            if spac:
                 for field in ["공모가", "증권사", "공모가_근거"]:
                     metrics.pop(field, None)
-                if not has_value(metrics.get("유통가능주식수")):
-                    for field in ["유통가능비율", "시가총액_억원", "유통가능_근거", "시가총액_근거"]:
-                        metrics.pop(field, None)
             for key, value in metrics.items():
                 if has_value(value):
                     row[key] = value
@@ -1574,11 +1595,15 @@ def is_valid_underwriter(value):
     return bool(re.search(r"증권|투자", value))
 
 
-def parse_prospectus_metrics(text):
+def parse_prospectus_metrics(text, spac=False):
     offer_price, offer_source = extract_offer_price(text)
     competition, competition_source = extract_demand_competition(text)
-    lockup_ratio, lockup_total, lockup_uncommitted, lockup_source = extract_lockup_ratio(text)
-    float_shares, float_ratio, float_source = extract_float_shares(text)
+    if spac:
+        lockup_ratio, lockup_total, lockup_uncommitted, lockup_source = pd.NA, pd.NA, pd.NA, ""
+        float_shares, float_ratio, float_source = pd.NA, pd.NA, ""
+    else:
+        lockup_ratio, lockup_total, lockup_uncommitted, lockup_source = extract_lockup_ratio(text)
+        float_shares, float_ratio, float_source = extract_float_shares(text)
     market_cap, market_cap_source = extract_market_cap(text, offer_price, float_shares, float_ratio)
     if "주는 상장 직후 유통" in float_source and has_value(offer_price):
         market_cap = numbers_from_line(float_source)[0] * offer_price / 100_000_000
@@ -1841,6 +1866,7 @@ def subscription_dates(start, end):
 
 
 def to_excel_shape(df):
+    df = without_spac_ratios(df)
     for col in INTERNAL_COLUMNS:
         if col not in df.columns:
             df[col] = ""
@@ -2010,14 +2036,15 @@ def save_outputs(df, output_csv=OUTPUT_CSV, output_xlsx=OUTPUT_XLSX, raw_output_
     for col in INTERNAL_COLUMNS:
         if col not in df.columns:
             df[col] = ""
-    raw_df = df[INTERNAL_COLUMNS]
+    raw_df = without_spac_ratios(df[INTERNAL_COLUMNS])
     raw_df.to_csv(raw_output_csv, index=False, encoding="utf-8-sig")
     # 철회·다음 해로 연기된 건은 원자료에 보존하고 집계에서 분리한다.
     active = raw_df["공모상태"].ne("공모철회") & ~(raw_df["공모상태"].eq("증권신고서제출") & raw_df["상장일"].fillna("").eq(""))
     excel_df = to_excel_shape(raw_df.loc[active].reset_index(drop=True))
     excel_df = apply_existing_manual_result_values(excel_df, output_csv)
     for col in ["수요예측_경쟁률", "의무확약비율_전", "일반청약_경쟁률", "의무확약비율_후", "유통가능비율_후"]:
-        missing = raw_df.loc[active & ~raw_df[col].map(has_value), "회사"].tolist()
+        required = active & ~raw_df["회사"].map(is_spac_company) if col in SPAC_EXCLUDED_FIELDS else active
+        missing = raw_df.loc[required & ~raw_df[col].map(has_value), "회사"].tolist()
         if missing:
             print(f"::warning::{col} 미확인 {', '.join(missing)}")
     sync_manual_inputs_from_excel(excel_df)
