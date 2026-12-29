@@ -1,0 +1,26 @@
+name: Collect historical IPO share counts
+on:
+  push:
+    branches: [ipo-audit-20261229]
+    paths: [gather.py]
+permissions:
+  contents: write
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: python gather.py
+        env:
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add tables.json.gz
+          git commit -m "Collect public IPO subscription and allocation data"
+          git push origin HEAD:ipo-audit-20261229
