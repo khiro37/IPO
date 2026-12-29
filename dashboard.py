@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 import altair as alt
 import pandas as pd
 import streamlit as st
+from lockup import LOCKUPS, format_lockup, original_ratios
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -180,6 +181,8 @@ def rounded_number_or_blank(value):
 
 
 def parse_number(value):
+    if isinstance(value, (int, float)) and pd.notna(value):
+        return value
     if pd.isna(value):
         return pd.NA
     text = str(value).strip()
@@ -272,7 +275,10 @@ def build_watch_stats(table, group_label="전체"):
                 "유통주식수 비율",
                 "유통주식 비율(후)",
             ]:
-                row[col] = percent_display_from_display_values(year_table[col])
+                if col in LOCKUPS:
+                    row[col] = format_lockup(pd.to_numeric(year_table[col], errors="coerce").mean())
+                else:
+                    row[col] = percent_display_from_display_values(year_table[col])
             open_price_table = rows_with_numeric_value(year_table, "시초가")
             close_price_table = rows_with_numeric_value(year_table, "종가")
             avg_sell_price_table = rows_with_numeric_value(year_table, "평균 매도가")
@@ -354,7 +360,7 @@ def style_watch_table(display_table, full_table):
     for col in display_table.columns:
         if col in [*WATCH_HIGHER_BETTER_COLUMNS, *WATCH_LOWER_BETTER_COLUMNS, "시가총액"]:
             styles[col] = display_table[col].map(lambda value, col=col: style_cell(value, col))
-    return display_table.style.apply(lambda _: styles, axis=None)
+    return display_table.style.apply(lambda _: styles, axis=None).format({col: format_lockup for col in LOCKUPS})
 
 
 def prepare_watch_display_table(table):
@@ -383,7 +389,10 @@ def watch_column_config():
     for col in WATCH_COMPETITION_COLUMNS:
         config[col] = st.column_config.NumberColumn(col, format="%,.2f")
     for col in WATCH_PERCENT_DISPLAY_COLUMNS:
-        config[col] = st.column_config.NumberColumn(col, format="%.5f%%" if col == "의무확약비율(전)" else "%.2f%%")
+        if col in LOCKUPS:
+            config[col] = st.column_config.NumberColumn(col, help="수량 기준 · 0보다 크고 0.01% 미만이면 <0.01%로 표시")
+        else:
+            config[col] = st.column_config.NumberColumn(col, format="%.2f%%")
     return config
 
 
@@ -484,8 +493,8 @@ def history_to_watch_table(df):
     table["상장일"] = column_or_blank(df, "상장일").fillna("")
     table["수요예측\n경쟁률"] = column_or_blank(df, "수요예측_경쟁률").map(rounded_number_or_blank)
     table["일반청약\n경쟁률"] = column_or_blank(df, "일반청약_경쟁률").map(rounded_number_or_blank)
-    table["의무확약비율(전)"] = column_or_blank(df, "의무확약비율_전").map(percent_string)
-    table["의무확약비율(후)"] = column_or_blank(df, "의무확약비율_후").map(percent_string)
+    table["의무확약비율(전)"] = pd.to_numeric(column_or_blank(df, "의무확약비율_전"), errors="coerce")
+    table["의무확약비율(후)"] = pd.to_numeric(column_or_blank(df, "의무확약비율_후"), errors="coerce")
     table["유통주식수 비율"] = column_or_blank(df, "유통주식수_비율").map(percent_string)
     table["유통주식 비율(후)"] = column_or_blank(df, "유통주식_비율_후").map(percent_string)
     table["시가총액"] = column_or_blank(df, "시가총액_억원").map(market_cap_string)
@@ -506,6 +515,14 @@ def watch_file_to_table(df):
     raw_type = column_or_blank(df, "구분")
     raw_name = column_or_blank(df, "종목")
     table = normalize_watch_columns(df)
+    # 결과 CSV의 퍼센트 문자열은 표시 전용이다. 계산은 대응하는 원자료로만 한다.
+    raw = pd.read_csv(BASE_DIR / "ipo_watch_raw.csv", dtype=str, keep_default_na=False)
+    ratios = original_ratios(raw)
+    ratios.index = pd.MultiIndex.from_frame(raw[["회사", "상장일"]])
+    keys = pd.MultiIndex.from_frame(table[["종목", "상장일"]].fillna(""))
+    matched = ratios[~ratios.index.duplicated(keep="last")].reindex(keys)
+    for col in LOCKUPS:
+        table[col] = matched[col].to_numpy()
     spec_mask = is_spec_row(raw_type, raw_name)
     table.loc[spec_mask, "업종"] = "스펙"
     listed_dates = pd.to_datetime(table["상장일"], errors="coerce")
@@ -603,8 +620,8 @@ def watch_table_to_history_frame(table):
     out["증권사"] = column_or_blank(source, "증권사").astype(str).str.strip().replace("", "미기재")
     out["수요예측_경쟁률"] = column_or_blank(source, "수요예측\n경쟁률").map(parse_number)
     out["일반청약_경쟁률"] = column_or_blank(source, "일반청약\n경쟁률").map(parse_number)
-    out["의무확약비율_전"] = column_or_blank(source, "의무확약비율(전)").map(parse_percent_value)
-    out["의무확약비율_후"] = column_or_blank(source, "의무확약비율(후)").map(parse_percent_value)
+    out["의무확약비율_전"] = pd.to_numeric(column_or_blank(source, "의무확약비율(전)"), errors="coerce")
+    out["의무확약비율_후"] = pd.to_numeric(column_or_blank(source, "의무확약비율(후)"), errors="coerce")
     out["유통주식수_비율"] = column_or_blank(source, "유통주식수 비율").map(parse_percent_value)
     out["유통주식_비율_후"] = column_or_blank(source, "유통주식 비율(후)").map(parse_percent_value)
     out["시가총액_억원"] = column_or_blank(source, "시가총액").map(parse_number)
@@ -895,7 +912,7 @@ def load_history():
     if not HISTORY_FILE.exists():
         st.error("ipo_history.csv가 없습니다. 먼저 `.venv/bin/python ipo/build_ipo_history.py`를 실행하세요.")
         st.stop()
-    df = pd.read_csv(HISTORY_FILE)
+    df = pd.read_csv(HISTORY_FILE, float_precision="round_trip")
     if "연도" in df.columns:
         df = df[pd.to_numeric(df["연도"], errors="coerce").ne(2020)].copy()
     numeric_cols = [
@@ -981,14 +998,17 @@ def line_chart(df, x, y, title, color="#EB5757", height=330):
 
 def scatter_chart(df, x, y, color_field, x_title, y_title, x_is_percent=False, show_profit=True):
     base = df.dropna(subset=[x, y]).copy()
-    x_axis = alt.Axis(format=".1%") if x_is_percent else alt.Axis()
+    lockup_axis = x in LOCKUPS.values()
+    if lockup_axis:
+        base["확약비율표시"] = base[x].map(format_lockup)
+    x_axis = alt.Axis(format=".2%" if lockup_axis else ".1%") if x_is_percent else alt.Axis()
     x_tooltip_format = ".1%" if x_is_percent else ",.2f"
     tooltip = [
         alt.Tooltip("연도:O"),
         alt.Tooltip("종목:N"),
         alt.Tooltip("업종:N"),
         alt.Tooltip("증권사:N"),
-        alt.Tooltip(f"{x}:Q", title=x_title, format=x_tooltip_format),
+        alt.Tooltip("확약비율표시:N", title=x_title) if lockup_axis else alt.Tooltip(f"{x}:Q", title=x_title, format=x_tooltip_format),
         alt.Tooltip(f"{y}:Q", title=y_title, format=".1%"),
     ]
     if show_profit:
@@ -1422,7 +1442,7 @@ with tab_factor:
 with tab_watch:
     st.subheader("공모주 청약 지표")
     watch_df = pd.read_csv(WATCH_FILE) if WATCH_FILE.exists() else pd.DataFrame()
-    watch_table = merge_watch_and_history(watch_df, pd.read_csv(HISTORY_FILE)).fillna("")
+    watch_table = merge_watch_and_history(watch_df, pd.read_csv(HISTORY_FILE, float_precision="round_trip")).fillna("")
     watch_table = apply_manual_inputs(watch_table)
     watch_table = format_watch_table(watch_table)
     watch_table = filter_by_industry_group(watch_table, selected_industry_group).copy()
@@ -1440,7 +1460,7 @@ with tab_watch:
     watch_table = sort_watch_table(watch_table)
     watch_editor_table = prepare_watch_editor_table(watch_table)
     watch_table = prepare_watch_display_table(watch_table[["_row_id", *WATCH_COLUMNS]])
-    st.caption("청약 경쟁률, 확약비율, 유통비율, 시가총액과 상장 후 가격 흐름을 종목별로 정리합니다.")
+    st.caption("의무확약비율은 수요예측 신청 수량(전)과 기관 배정 수량(후)을 기준으로 합니다. 확약이 없으면 0.00%, 0% 초과 0.01% 미만은 <0.01%로 표시합니다.")
     watch_stats_display = watch_stats if is_admin else mask_public_columns(watch_stats, ["수익금"])
     st.dataframe(watch_stats_display, width="stretch", hide_index=True)
     visible_watch_table = (watch_table if is_admin else mask_public_columns(watch_table)).copy()

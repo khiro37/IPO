@@ -5,6 +5,19 @@ import ipo_watch as ipo
 
 
 class DisclosureTests(unittest.TestCase):
+    def test_lockup_display(self):
+        cases = [(0, "0.00%"), (0.000025, "<0.01%"), (0.00009999, "<0.01%"),
+                 (0.0001, "0.01%"), (0.00163934, "0.16%"), (1, "100.00%"), (pd.NA, "")]
+        for value, expected in cases:
+            self.assertEqual(ipo.format_lockup(value), expected)
+
+    def test_lockup_precision(self):
+        rows = pd.DataFrame([{"의무보유확약_계": 79929600, "의무보유확약_미확약": 79927600,
+                              "의무확약비율_전": 0, "의무확약비율_후": 2000/1220000}])
+        values = ipo.original_ratios(rows).iloc[0]
+        self.assertEqual(values["의무확약비율(전)"], 2000/79929600)
+        self.assertEqual(values["의무확약비율(후)"], 2000/1220000)
+
     def test_demand(self):
         text = ("수요예측 참여 내역 " + " ".join(["주석"] * 4000)
                 + " 수량 100 200 700 1,000 경쟁률(주2) 1 2 7 10 주1) 설명 "

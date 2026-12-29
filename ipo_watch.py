@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
 
 import pandas as pd
+from lockup import LOCKUPS, format_lockup, original_ratios
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -1853,8 +1854,9 @@ def to_excel_shape(df):
     shaped["상장일"] = df["상장일"]
     shaped["수요예측\n경쟁률"] = df["수요예측_경쟁률"].map(safe_float)
     shaped["일반청약\n경쟁률"] = df["일반청약_경쟁률"].map(safe_float)
-    shaped["의무확약비율(전)"] = df["의무확약비율_전"].map(format_percent)
-    shaped["의무확약비율(후)"] = df["의무확약비율_후"].map(format_percent)
+    ratios = original_ratios(df)
+    for col in LOCKUPS:
+        shaped[col] = ratios[col].map(format_lockup)
     shaped["유통주식수 비율"] = df["유통가능비율"].map(format_percent)
     shaped["유통주식 비율(후)"] = df["유통가능비율_후"].map(format_percent)
     shaped["시가총액"] = df["시가총액_억원"].map(format_market_cap)
@@ -2022,6 +2024,18 @@ def save_outputs(df, output_csv=OUTPUT_CSV, output_xlsx=OUTPUT_XLSX, raw_output_
     excel_df.to_csv(output_csv, index=False, encoding="utf-8-sig")
     with pd.ExcelWriter(output_xlsx, engine="openpyxl") as writer:
         excel_df.to_excel(writer, index=False, sheet_name="IPO자동수집")
+        write_lockup_cells(writer.sheets["IPO자동수집"], raw_df.loc[active])
+
+
+def write_lockup_cells(sheet, raw):
+    """엑셀은 원본 비율로 계산하고 셀 서식으로만 작은 수를 구분한다."""
+    ratios = original_ratios(raw)
+    headers = {cell.value: cell.column for cell in sheet[1]}
+    for col in LOCKUPS:
+        for i, ratio in enumerate(ratios[col], start=2):
+            cell = sheet.cell(i, headers[col])
+            cell.value = float(ratio) if pd.notna(ratio) else None
+            cell.number_format = '[>=0.0001]0.00%;[>0]"<0.01%";0.00%'
 
 
 def parse_args():
