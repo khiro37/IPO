@@ -1480,7 +1480,7 @@ with tab_watch:
     watch_table = prepare_watch_display_table(watch_table[["_row_id", *WATCH_COLUMNS]])
     st.caption("의무확약비율은 수요예측 신청 수량(전)과 기관 배정 수량(후)을 기준으로 합니다. 확약이 없으면 0.00%, 0% 초과 0.01% 미만은 <0.01%로 표시합니다.")
     watch_stats_display = watch_stats if is_admin else mask_public_columns(watch_stats, ["수익금"])
-    st.dataframe(watch_stats_display, width="stretch", hide_index=True)
+    st.dataframe(watch_stats_display, width="stretch", hide_index=True, placeholder=" ")
     visible_watch_table = (watch_table if is_admin else mask_public_columns(watch_table)).copy()
     def collection_status(row):
         listed = pd.to_datetime(row.get("상장일"), errors="coerce")
@@ -1500,6 +1500,7 @@ with tab_watch:
         width="stretch",
         hide_index=True,
         column_config=watch_column_config(),
+        placeholder=" ",
     )
     if is_admin:
         with st.expander("평균 매도가/수익금 입력"):
